@@ -153,8 +153,16 @@ fn get_boringssl_source_path(config: &Config) -> &Path {
         // NOTE: .git can be both file and dir, depening on whether it was copied from a submodule
         // or created by the patches code.
         let src_git_path = src_path.join(".git");
-        let _ = fs::remove_file(&src_git_path);
-        let _ = fs::remove_dir_all(&src_git_path);
+        if src_git_path.is_dir() {
+            // A copied submodule `.git` holds read-only pack files. Where the filesystem has no
+            // POSIX delete (e.g. ReFS), `remove_dir_all` stops at the first one and leaves a
+            // broken `.git` behind; `git apply` then resolves the enclosing repository and
+            // skips every patch with exit status 0, so the bindings come out unpatched.
+            clear_readonly(&src_git_path).expect("clearing read-only flags in the copied .git");
+            fs::remove_dir_all(&src_git_path).expect("removing the copied boringssl .git");
+        } else {
+            let _ = fs::remove_file(&src_git_path);
+        }
 
         src_path
     })
@@ -491,6 +499,29 @@ fn ensure_patches_applied(config: &Config) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
+fn clear_readonly(path: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            clear_readonly(&entry.path())?;
+        } else {
+            let mut perms = entry.metadata()?.permissions();
+            if perms.readonly() {
+                #[allow(clippy::permissions_set_readonly_false)]
+                perms.set_readonly(false);
+                fs::set_permissions(entry.path(), perms)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn clear_readonly(_path: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 fn apply_patch(config: &Config, patch_name: &str) -> io::Result<()> {
     let src_path = get_boringssl_source_path(config);
     #[cfg(not(windows))]
@@ -510,12 +541,20 @@ fn apply_patch(config: &Config, patch_name: &str) -> io::Result<()> {
         args.push("-p2");
     }
 
-    run_command(
+    let out = run_command(
         Command::new("git")
             .args(&args)
             .arg(cmd_path)
             .current_dir(src_path),
     )?;
+
+    // `git apply` run below another repository skips the paths outside it and still exits 0.
+    if String::from_utf8_lossy(&out.stderr).contains("Skipped patch") {
+        return Err(io::Error::other(format!(
+            "git apply skipped parts of {patch_name} in {}",
+            src_path.display()
+        )));
+    }
 
     Ok(())
 }
